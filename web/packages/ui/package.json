@@ -1,0 +1,9 @@
+{
+  "name": "@arctic/ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": { "./*": "./src/*" },
+  "scripts": { "typecheck": "tsc -p ." },
+  "peerDependencies": { "react": "^19", "react-router-dom": "^7", "lucide-react": "*" }
+}

@@ -1,0 +1,44 @@
+# KEDA scale-to-zero on Mongo queue depth for media kinds. See
+# worker-light/scaledobject.yaml for why KEDA's MongoDB scaler (and the
+# run_after over-count caveat). From 0, the first pending row activates the
+# Deployment; expect ~1-2 min cold start (Spot node provisioning + image pull).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker-media
+spec:
+  scaleTargetRef:
+    name: worker-media
+  minReplicaCount: 0     # overlays patch max
+  maxReplicaCount: 8
+  pollingInterval: 20
+  cooldownPeriod: 600    # 10 idle minutes before scaling back to 0
+  fallback:
+    failureThreshold: 3
+    replicas: 1
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+  triggers:
+    - type: mongodb
+      name: item-import
+      authenticationRef:
+        name: keda-mongodb
+      metadata:
+        dbName: PLACEHOLDER   # replaced from arctic-config MONGODB_DB
+        collection: queue
+        query: '{"status": "pending", "kind": "item_import"}'
+        queryValue: "2"       # each import streams a whole manifest
+        activationQueryValue: "0"
+    - type: mongodb
+      name: media-probe
+      authenticationRef:
+        name: keda-mongodb
+      metadata:
+        dbName: PLACEHOLDER
+        collection: queue
+        query: '{"status": "pending", "kind": "media_probe"}'
+        queryValue: "25"
+        activationQueryValue: "0"

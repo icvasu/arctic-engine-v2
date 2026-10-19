@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: contributor-api
+  labels:
+    app.kubernetes.io/name: contributor-api
+  annotations:
+    # Container-native load balancing (NEGs): GCLB talks to pod IPs directly.
+    cloud.google.com/neg: '{"ingress": true}'
+    cloud.google.com/backend-config: '{"default": "contributor-api"}'
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: contributor-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: contributor-api
+spec:
+  # Cloud Armor policy, created with gcloud (deploy/README.md#cloud-armor):
+  # per-IP rate limit (throttle at 600 req/min, 10 min ban above 3000 req/min)
+  # plus the preconfigured sqli/xss/lfi WAF rules. Overlays set the env name.
+  securityPolicy:
+    name: PLACEHOLDER-contributor-api
+  # Contributor calls are short (claim, draft, submit); fail fast.
+  timeoutSec: 30
+  connectionDraining:
+    drainingTimeoutSec: 30
+  healthCheck:
+    # LB health = process up. Mongo readiness is enforced by the pod readiness
+    # probe (/readyz), which takes the pod out of the NEG on its own.
+    type: HTTP
+    requestPath: /healthz
+    port: 8000
+    checkIntervalSec: 10
+    timeoutSec: 5
+    healthyThreshold: 1
+    unhealthyThreshold: 3
+  logging:
+    enable: true
+    sampleRate: 0.1

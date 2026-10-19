@@ -1,0 +1,27 @@
+# FALLBACK ONLY. Not listed in kustomization.yaml.
+#
+# Use when KEDA is unavailable: remove scaledobject.yaml from base/kustomization.yaml
+# and add this file instead. CPU is a weak proxy for queue depth (an idle
+# poller and a backlog-draining worker can look similar), so keep min >= 1.
+# Never apply both: two HPAs on one Deployment fight.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker-media
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: worker-media
+  minReplicas: 1   # CPU cannot wake a Deployment from 0
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300

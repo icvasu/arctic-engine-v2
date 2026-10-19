@@ -1,0 +1,89 @@
+# Applies indexes (api/app/db/indexes.py) and the template catalog before every
+# rollout: an ArgoCD PreSync hook, so new pods never start against missing indexes.
+#
+# Rules this file relies on:
+#  * Migrations are EXPAND-ONLY (add index / add template version). Old pods keep
+#    running during and after the Job; a destructive change ships in two
+#    releases (stop using it, then drop it).
+#  * PreSync runs BEFORE the Sync phase creates this release's ConfigMap (whose
+#    name carries a content hash), so the Job must not reference arctic-config.
+#    APP_ENV / MONGODB_DB / LOG_LEVEL are copied in at build time by kustomize
+#    `replacements` (base/kustomization.yaml). The only runtime dependency is the
+#    long-lived Secret arctic-secrets; see deploy/README.md#first-sync for the
+#    one-time bootstrap of a brand-new namespace.
+#  * Runs as the namespace default KSA with no token: it needs Mongo, not GCP.
+#  * Every sync re-runs it (including staging selfHeal syncs); it must be
+#    idempotent, which create_index already is.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  labels:
+    app.kubernetes.io/name: migrate
+    app.kubernetes.io/component: migrate
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    # Keep the last run (logs) until the next sync replaces it.
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2
+  # Online index builds on 10 lakh items take minutes, not hours.
+  activeDeadlineSeconds: 1200
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: api
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.db.migrate"]
+          env:
+            - name: APP_ENV
+              value: PLACEHOLDER     # replaced from arctic-config
+            - name: MONGODB_DB
+              value: PLACEHOLDER     # replaced from arctic-config
+            - name: LOG_LEVEL
+              value: PLACEHOLDER     # replaced from arctic-config
+            - name: MONGODB_URI
+              valueFrom:
+                secretKeyRef:
+                  name: arctic-secrets
+                  key: MONGODB_URI
+            # Settings may require it at import time; migrate never signs tokens.
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: arctic-secrets
+                  key: JWT_SECRET
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

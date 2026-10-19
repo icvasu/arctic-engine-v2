@@ -1,0 +1,9 @@
+# Context is the repo root; the web build needs web/ and the nginx config.
+**
+!web/
+!deploy/docker/nginx.conf
+web/**/node_modules
+web/**/dist
+web/**/.env*
+web/**/.DS_Store
+web/**/*.tsbuildinfo

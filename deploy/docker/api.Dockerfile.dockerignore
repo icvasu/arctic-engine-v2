@@ -1,0 +1,11 @@
+# Context is the repo root; only api/ is needed, minus local state.
+**
+!api/
+api/.venv
+api/.local
+api/tests
+api/**/__pycache__
+api/.mypy_cache
+api/.ruff_cache
+api/.pytest_cache
+api/.env*

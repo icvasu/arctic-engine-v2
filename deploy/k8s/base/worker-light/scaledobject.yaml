@@ -1,0 +1,70 @@
+# KEDA autoscaling on Mongo queue depth (pending rows per kind).
+#
+# Why KEDA + MongoDB scaler: the api/workers expose no Prometheus metrics yet,
+# and Mongo `queue` IS the source of truth (contract §8), so scaling on
+# countDocuments({status:"pending", kind}) needs no extra moving parts. Each
+# kind is its own trigger; KEDA scales to the MAX of the per-trigger desires.
+# The query hits the {status, kind, run_after} index prefix.
+#
+# Known over-count: rows with run_after in the future (backoff retries) count as
+# pending. A static query cannot say "run_after <= now". Harmless: at worst a
+# few extra pods idle-poll until cooldown.
+#
+# Fallback (if KEDA is not installed or Mongo is unreachable from it): see
+# hpa-cpu-fallback.yaml in this directory and deploy/README.md#autoscaling.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker-light
+spec:
+  scaleTargetRef:
+    name: worker-light
+  minReplicaCount: 1     # overlays patch min/max
+  maxReplicaCount: 10
+  pollingInterval: 15
+  cooldownPeriod: 300
+  # If the scaler errors 3 polls in a row, hold at 2 replicas instead of freezing.
+  fallback:
+    failureThreshold: 3
+    replicas: 2
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 60
+  triggers:
+    # queryValue = target pending rows PER REPLICA for that kind.
+    - type: mongodb
+      name: auto-check
+      authenticationRef:
+        name: keda-mongodb
+      metadata:
+        dbName: PLACEHOLDER   # replaced from arctic-config MONGODB_DB (kustomize replacements)
+        collection: queue
+        query: '{"status": "pending", "kind": "auto_check"}'
+        queryValue: "50"
+        activationQueryValue: "0"
+    - type: mongodb
+      name: payout-dispatch
+      authenticationRef:
+        name: keda-mongodb
+      metadata:
+        dbName: PLACEHOLDER
+        collection: queue
+        query: '{"status": "pending", "kind": "payout_dispatch"}'
+        queryValue: "20"
+        activationQueryValue: "0"
+    - type: mongodb
+      name: event-dispatch
+      authenticationRef:
+        name: keda-mongodb
+      metadata:
+        dbName: PLACEHOLDER
+        collection: queue
+        query: '{"status": "pending", "kind": "event_dispatch"}'
+        queryValue: "200"
+        activationQueryValue: "0"

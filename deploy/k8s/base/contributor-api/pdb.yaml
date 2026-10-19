@@ -1,0 +1,10 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: contributor-api
+spec:
+  # maxUnavailable (not minAvailable) so a 1-replica staging never blocks node drains.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: contributor-api

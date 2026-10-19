@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-light
+  labels:
+    app.kubernetes.io/name: worker-light
+    app.kubernetes.io/component: worker
+spec:
+  # No `replicas`: the KEDA ScaledObject (via its HPA) owns it.
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-light
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-light
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: worker-light
+      # Lets an in-flight job finish on SIGTERM. A job killed mid-run is not lost:
+      # its lease expires and another worker re-claims it (contract §8).
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: worker-light
+      containers:
+        - name: worker
+          image: api   # same image as the api; only the command differs
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.worker", "--kinds", "auto_check,payout_dispatch,event_dispatch"]
+          envFrom:
+            - configMapRef:
+                name: arctic-config
+            - secretRef:
+                name: arctic-secrets
+          env:
+            - name: POD_NAME   # handy as queue.leased_by
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 512Mi
+          # No HTTP probes: the worker has no port. A crashed process restarts via
+          # the container restart policy. When app.worker grows a heartbeat file,
+          # add: livenessProbe.exec ["python","-m","app.worker","--check-heartbeat"].
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

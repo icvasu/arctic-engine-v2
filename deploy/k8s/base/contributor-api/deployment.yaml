@@ -1,0 +1,134 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: contributor-api
+  labels:
+    app.kubernetes.io/name: contributor-api
+    app.kubernetes.io/component: api
+spec:
+  # Public surface for contributors (1 lakh+ users): explore, apply, assess,
+  # claim/submit, earnings. Same image as console-api, API_SURFACE=contributor.
+  # No `replicas`: the HPA owns it. Leaving it out stops ArgoCD selfHeal and the
+  # HPA from fighting, and a re-sync never resets a scaled-up Deployment to 1.
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: contributor-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: contributor-api
+        app.kubernetes.io/component: api
+    spec:
+      serviceAccountName: contributor-api
+      # 25s uvicorn graceful shutdown + 10s preStop (NEG deregistration) + slack.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: contributor-api
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: contributor-api
+      containers:
+        - name: api
+          image: api   # set per overlay via kustomize `images:`
+          imagePullPolicy: IfNotPresent
+          # The image CMD is the uvicorn command; spelled out here so the
+          # Deployment documents exactly what runs.
+          command:
+            - uvicorn
+            - app.main:app
+            - --host=0.0.0.0
+            - --port=8000
+            - --proxy-headers
+            - --forwarded-allow-ips=*
+            - --timeout-graceful-shutdown=25
+            - --no-server-header
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: arctic-config
+            - secretRef:
+                name: arctic-secrets
+          env:
+            # Explicit env wins over envFrom: these two differ per surface.
+            - name: API_SURFACE
+              value: contributor
+            - name: CORS_ORIGINS
+              valueFrom:
+                configMapKeyRef:
+                  name: arctic-config
+                  key: CONTRIBUTOR_CORS_ORIGINS
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+              ephemeral-storage: 512Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30   # up to 60s to boot
+          livenessProbe:
+            # Process-only check. Never Mongo: a DB blip must not restart every pod.
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 4
+          readinessProbe:
+            # Mongo ping. A pod that cannot reach Mongo stops taking traffic.
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                # Give GCLB time to drop the endpoint before uvicorn stops accepting.
+                command: ["sleep", "10"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

@@ -1,0 +1,46 @@
+# Arctic v2 PROD. MANUAL sync: no `automated` block. A promote commit makes the
+# app OutOfSync; a human reviews the diff in the ArgoCD UI and presses Sync
+# (or `argocd app sync arctic-v2-prod`). The PreSync migrate Job runs first.
+# selfHeal is therefore off too: drift shows as OutOfSync and alerts instead of
+# being silently reverted.
+#
+# Lives in a NEW cluster/project (arctic-v2), never the live Arctic Engine one.
+# repoURL is a placeholder until the monorepo has a remote.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: arctic-v2-prod
+  namespace: argocd
+  labels:
+    arctic.v2/env: prod
+  # No resources-finalizer on prod: deleting the Application by mistake must
+  # orphan the workloads, not delete them.
+spec:
+  project: default
+  source:
+    repoURL: git@bitbucket.org:REPLACE-ME/arctic-v2.git
+    targetRevision: main
+    path: deploy/k8s/overlays/prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: arctic-v2-prod
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+      - PruneLast=true            # old hashed ConfigMaps go after new pods are up
+      # Manual syncs prune too (`argocd app sync --prune`, or tick PRUNE in the UI).
+      - ApplyOutOfSyncOnly=true
+      - RespectIgnoreDifferences=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+  # Replica counts belong to the HPAs / KEDA; never diff on them.
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+  revisionHistoryLimit: 20

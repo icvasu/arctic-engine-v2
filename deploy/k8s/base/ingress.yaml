@@ -1,0 +1,123 @@
+# Two GCE external HTTPS load balancers per environment:
+#   public   app.<domain>      -> contributor-web (Cloud CDN), and /v1/* -> contributor-api
+#            api.<domain>      -> contributor-api (Cloud Armor rate limit + WAF)
+#   console  console.<domain>      -> console-web, and /v1/* -> console-api
+#            console-api.<domain>  -> console-api (scripts / API clients)
+#            every console backend is behind IAP (+ optional IP allowlist).
+# Split so the internal surface has its own IP, cert and blast radius, and a
+# public-LB misconfiguration can never expose the console.
+#
+# Why <app host>/v1 also routes to the matching api: both SPAs call `/v1`
+# same-origin (exactly like the Vite dev proxy in web/apps/*/vite.config.ts).
+# No CORS preflights, and on the console one IAP session cookie covers page and
+# API (no cross-origin IAP redirects). api.<domain> and console-api.<domain>
+# stay for mobile/scripts/API clients (console-api: IAP with a Google OIDC token).
+#
+# Hosts are written as <sub>.PLACEHOLDER_DOMAIN; kustomize replacements swap in
+# PUBLIC_DOMAIN from arctic-config. Static IPs are reserved with gcloud
+# (deploy/README.md#bootstrap) and named per env by the overlays.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: public
+  annotations:
+    kubernetes.io/ingress.class: gce
+    kubernetes.io/ingress.global-static-ip-name: PLACEHOLDER-public-ip
+    networking.gke.io/managed-certificates: public-cert
+    networking.gke.io/v1beta1.FrontendConfig: https-redirect
+spec:
+  rules:
+    - host: app.PLACEHOLDER_DOMAIN
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: contributor-api
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: contributor-web
+                port:
+                  name: http
+    - host: api.PLACEHOLDER_DOMAIN
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: contributor-api
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: console
+  annotations:
+    kubernetes.io/ingress.class: gce
+    kubernetes.io/ingress.global-static-ip-name: PLACEHOLDER-console-ip
+    networking.gke.io/managed-certificates: console-cert
+    networking.gke.io/v1beta1.FrontendConfig: https-redirect
+spec:
+  rules:
+    - host: console.PLACEHOLDER_DOMAIN
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: console-api
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: console-web
+                port:
+                  name: http
+    - host: console-api.PLACEHOLDER_DOMAIN
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: console-api
+                port:
+                  name: http
+---
+apiVersion: networking.gke.io/v1
+kind: ManagedCertificate
+metadata:
+  name: public-cert
+spec:
+  domains:
+    - app.PLACEHOLDER_DOMAIN
+    - api.PLACEHOLDER_DOMAIN
+---
+apiVersion: networking.gke.io/v1
+kind: ManagedCertificate
+metadata:
+  name: console-cert
+spec:
+  domains:
+    - console.PLACEHOLDER_DOMAIN
+    - console-api.PLACEHOLDER_DOMAIN
+---
+apiVersion: networking.gke.io/v1beta1
+kind: FrontendConfig
+metadata:
+  name: https-redirect
+spec:
+  redirectToHttps:
+    enabled: true
+    responseCodeName: MOVED_PERMANENTLY_DEFAULT
+  sslPolicy: arctic-v2-modern-tls   # gcloud compute ssl-policies create ... --min-tls-version 1.2 --profile MODERN

@@ -1,0 +1,64 @@
+# Included by every overlay (not by base): replacements must run after the
+# overlay has merged its config.env into arctic-config, otherwise they would
+# copy the base PLACEHOLDERs.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Copy values from arctic-config into places that cannot read a ConfigMap at
+# runtime: KEDA trigger metadata, the PreSync Job (see migrate-job/job.yaml),
+# and every hostname derived from PUBLIC_DOMAIN.
+replacements:
+  - source:
+      kind: ConfigMap
+      name: arctic-config
+      fieldPath: data.MONGODB_DB
+    targets:
+      - select:
+          kind: ScaledObject
+        fieldPaths:
+          - spec.triggers.*.metadata.dbName
+      - select:
+          kind: Job
+          name: migrate
+        fieldPaths:
+          - spec.template.spec.containers.[name=migrate].env.[name=MONGODB_DB].value
+  - source:
+      kind: ConfigMap
+      name: arctic-config
+      fieldPath: data.APP_ENV
+    targets:
+      - select:
+          kind: Job
+          name: migrate
+        fieldPaths:
+          - spec.template.spec.containers.[name=migrate].env.[name=APP_ENV].value
+  - source:
+      kind: ConfigMap
+      name: arctic-config
+      fieldPath: data.LOG_LEVEL
+    targets:
+      - select:
+          kind: Job
+          name: migrate
+        fieldPaths:
+          - spec.template.spec.containers.[name=migrate].env.[name=LOG_LEVEL].value
+  # "<sub>.PLACEHOLDER_DOMAIN": split on the first "." and replace the 2nd part.
+  - source:
+      kind: ConfigMap
+      name: arctic-config
+      fieldPath: data.PUBLIC_DOMAIN
+    targets:
+      - select:
+          kind: Ingress
+        fieldPaths:
+          - spec.rules.*.host
+        options:
+          delimiter: "."
+          index: 1
+      - select:
+          kind: ManagedCertificate
+        fieldPaths:
+          - spec.domains.*
+        options:
+          delimiter: "."
+          index: 1

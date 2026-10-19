@@ -1,0 +1,59 @@
+# Arctic v2 base. Not deployable on its own: images, namespace, domain, secret
+# names and GSA bindings are PLACEHOLDERs that each overlay fills in.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: arctic-v2
+      app.kubernetes.io/managed-by: argocd
+    includeSelectors: false   # selectors stay minimal and immutable
+
+resources:
+  - external-secret.yaml
+  - ingress.yaml
+  # contributor surface (public)
+  - contributor-api/serviceaccount.yaml
+  - contributor-api/deployment.yaml
+  - contributor-api/service.yaml
+  - contributor-api/hpa.yaml
+  - contributor-api/pdb.yaml
+  - contributor-web/deployment.yaml
+  - contributor-web/service.yaml
+  - contributor-web/hpa.yaml
+  - contributor-web/pdb.yaml
+  # console surface (internal, IAP)
+  - console-api/serviceaccount.yaml
+  - console-api/deployment.yaml
+  - console-api/service.yaml
+  - console-api/hpa.yaml
+  - console-api/pdb.yaml
+  - console-web/deployment.yaml
+  - console-web/service.yaml
+  - console-web/hpa.yaml
+  - console-web/pdb.yaml
+  # background work (same image as the apis)
+  - worker-light/serviceaccount.yaml
+  - worker-light/deployment.yaml
+  - worker-light/scaledobject.yaml   # KEDA; fallback: worker-light/hpa-cpu-fallback.yaml
+  - worker-light/pdb.yaml
+  - worker-media/serviceaccount.yaml
+  - worker-media/deployment.yaml
+  - worker-media/scaledobject.yaml   # KEDA; fallback: worker-media/hpa-cpu-fallback.yaml
+  # ArgoCD PreSync hook
+  - migrate-job/job.yaml
+
+configMapGenerator:
+  - name: arctic-config
+    envs:
+      - config.env
+  - name: contributor-web-runtime
+    files:
+      - config.json=contributor-web/config.json
+  - name: console-web-runtime
+    files:
+      - config.json=console-web/config.json
+
+# Values copied out of arctic-config (dbName, hosts, migrate env) are wired by
+# components/env-wiring, which overlays include so it runs AFTER their
+# config.env merge.

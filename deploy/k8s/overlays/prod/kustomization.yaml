@@ -1,0 +1,131 @@
+# Arctic v2 PROD. ArgoCD app: deploy/argocd/prod.yaml (MANUAL sync).
+# newTag values change only through the CI `promote` pipeline (a manual
+# Woodpecker deployment event), which copies the tags staging is running.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: arctic-v2-prod
+
+resources:
+  - ../../base
+
+components:
+  - ../../components/env-wiring
+
+images:
+  - name: api
+    newName: asia-south1-docker.pkg.dev/arctic-v2/apps/api
+    newTag: "000000000000"   # ci: promote
+  - name: contributor-web
+    newName: asia-south1-docker.pkg.dev/arctic-v2/apps/contributor-web
+    newTag: "000000000000"   # ci: promote
+  - name: console-web
+    newName: asia-south1-docker.pkg.dev/arctic-v2/apps/console-web
+    newTag: "000000000000"   # ci: promote
+
+configMapGenerator:
+  - name: arctic-config
+    behavior: merge
+    envs:
+      - config.env
+  - name: contributor-web-runtime
+    behavior: replace
+    files:
+      - config.json=contributor-web.config.json
+  - name: console-web-runtime
+    behavior: replace
+    files:
+      - config.json=console-web.config.json
+
+patches:
+  # ---- identity: KSA -> GSA (Workload Identity) ----------------------------
+  - target: {kind: ServiceAccount, name: contributor-api|console-api}
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/iam.gke.io~1gcp-service-account
+        value: arctic-v2-api-prod@arctic-v2.iam.gserviceaccount.com
+  - target: {kind: ServiceAccount, name: worker-light|worker-media}
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/iam.gke.io~1gcp-service-account
+        value: arctic-v2-worker-prod@arctic-v2.iam.gserviceaccount.com
+  # ---- secrets: Secret Manager names ---------------------------------------
+  - target: {kind: ExternalSecret, name: arctic-secrets}
+    patch: |-
+      - op: replace
+        path: /spec/data/0/remoteRef/key
+        value: prod-mongodb-uri
+      - op: replace
+        path: /spec/data/1/remoteRef/key
+        value: prod-jwt-secret
+  # ---- edge: static IPs, Cloud Armor policies ------------------------------
+  - target: {kind: Ingress, name: public}
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/kubernetes.io~1ingress.global-static-ip-name
+        value: arctic-v2-prod-public-ip
+  - target: {kind: Ingress, name: console}
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/kubernetes.io~1ingress.global-static-ip-name
+        value: arctic-v2-prod-console-ip
+  - target: {kind: BackendConfig, name: contributor-api}
+    patch: |-
+      - op: replace
+        path: /spec/securityPolicy/name
+        value: arctic-v2-prod-contributor-api
+  - target: {kind: BackendConfig, name: console-api|console-web}
+    patch: |-
+      - op: replace
+        path: /spec/securityPolicy/name
+        value: arctic-v2-prod-console-allowlist
+  # ---- scale: sized for 1 lakh active contributors ------------------------
+  - target: {kind: HorizontalPodAutoscaler, name: contributor-api}
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 3
+      - op: replace
+        path: /spec/maxReplicas
+        value: 60
+      # Fill after first sync, see deploy/README.md#rps-autoscaling.
+      - op: replace
+        path: /spec/metrics/1/external/metric/selector/matchLabels/resource.labels.backend_target_name
+        value: TODO-after-first-sync
+  - target: {kind: HorizontalPodAutoscaler, name: console-api}
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 6
+  - target: {kind: HorizontalPodAutoscaler, name: contributor-web}
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 6
+  - target: {kind: HorizontalPodAutoscaler, name: console-web}
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 3
+  - target: {kind: ScaledObject, name: worker-light}
+    patch: |-
+      - op: replace
+        path: /spec/minReplicaCount
+        value: 1
+      - op: replace
+        path: /spec/maxReplicaCount
+        value: 10
+  - target: {kind: ScaledObject, name: worker-media}
+    patch: |-
+      - op: replace
+        path: /spec/maxReplicaCount
+        value: 20

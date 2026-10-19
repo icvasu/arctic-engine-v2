@@ -1,0 +1,45 @@
+# Arctic v2 STAGING. Auto-sync with prune + selfHeal: a merged overlay change
+# (normally CI's tag bump) is live within ArgoCD's poll interval (~3 min).
+#
+# Lives in a NEW cluster/project (arctic-v2), never the live Arctic Engine one.
+# repoURL is a placeholder until the monorepo has a remote.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: arctic-v2-staging
+  namespace: argocd
+  labels:
+    arctic.v2/env: staging
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io   # deleting the app deletes its resources
+spec:
+  project: default
+  source:
+    repoURL: git@bitbucket.org:REPLACE-ME/arctic-v2.git
+    targetRevision: main
+    path: deploy/k8s/overlays/staging
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: arctic-v2-staging
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - PruneLast=true            # old hashed ConfigMaps go after new pods are up
+      - ApplyOutOfSyncOnly=true
+      - RespectIgnoreDifferences=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+  # Replica counts belong to the HPAs / KEDA; never diff on them.
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+  revisionHistoryLimit: 20

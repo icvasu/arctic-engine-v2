@@ -1,0 +1,57 @@
+# contributor-api scales on CPU AND requests per second; the HPA uses whichever
+# metric asks for more replicas.
+#
+# RPS comes from the GCLB metric loadbalancing.googleapis.com/https/backend_request_count
+# via the Custom Metrics Stackdriver Adapter (the adapter the current platform
+# already uses for its Pub/Sub HPAs). The selector pins the GCLB backend service
+# GKE generates for this Service's NEG (k8s1-<hash>-<ns>-contributor-api-80-<hash>).
+# That name only exists after the first Ingress sync, so overlays set it
+# (deploy/README.md#rps-autoscaling). Until then the external metric has no data
+# and the HPA scales on CPU alone.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: contributor-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: contributor-api
+  minReplicas: 3   # overlays patch min/max (prod 3-60)
+  maxReplicas: 60
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    - type: External
+      external:
+        metric:
+          name: loadbalancing.googleapis.com|https|backend_request_count
+          selector:
+            matchLabels:
+              resource.labels.backend_target_name: PLACEHOLDER_BACKEND_SERVICE
+        target:
+          # Requests/second per pod. A starting estimate for one uvicorn process
+          # on 500m-1 CPU; replace with the number from the pre-launch load test.
+          type: AverageValue
+          averageValue: "150"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+        - type: Pods
+          value: 6
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 20
+          periodSeconds: 60

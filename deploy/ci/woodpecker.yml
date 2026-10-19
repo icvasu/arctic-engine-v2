@@ -1,0 +1,199 @@
+# Woodpecker CI for the Arctic v2 monorepo.
+#
+# Repo setting: Settings -> General -> "Pipeline config path" = deploy/ci/woodpecker.yml
+#
+#   pull_request / any push : api lint+typecheck+test, web typecheck+build
+#   push to main            : + build & push api / contributor-web / console-web
+#                               images tagged <sha12>
+#                             + commit the new tags into overlays/staging
+#                               (ArgoCD auto-syncs staging)
+#   deployment -> production: promote. Copies the staging tags into
+#                             overlays/prod; ArgoCD prod then shows OutOfSync and
+#                             a human presses Sync. Trigger with:
+#                               woodpecker-cli pipeline deploy <repo> <pipeline#> production
+#
+# Secrets (Woodpecker repo secrets):
+#   gar_sa_key      JSON key of the CI GSA (roles/artifactregistry.writer on arctic-v2/apps)
+#   git_push_token  repo access token that may push to main (bump commits only)
+#
+# Bump commits carry "[CI SKIP]" so they do not trigger a pipeline of their own.
+# `$$` escapes shell variables from Woodpecker's own ${VAR} pre-processing.
+
+variables:
+  - &uv_image "ghcr.io/astral-sh/uv:0.11-python3.14-trixie-slim"
+  - &bun_image "oven/bun:1.3"
+  - &buildx_image "woodpeckerci/plugin-docker-buildx:6"
+  - &git_image "alpine/git:2.49.1"
+  - &registry "asia-south1-docker.pkg.dev"
+  - &repo_prefix "asia-south1-docker.pkg.dev/arctic-v2/apps"
+  - &on_main_push
+    - event: push
+      branch: main
+
+when:
+  - event: [pull_request, push, deployment, manual]
+
+services:
+  # Single-node replica set, like local dev and Atlas: transactions work.
+  mongo:
+    image: mongo:8.2
+    commands:
+      - mongod --replSet rs0 --bind_ip_all
+    when:
+      - event: [pull_request, push, manual]
+
+steps:
+  # ------------------------------------------------------------- checks ----
+  api-lint:
+    image: *uv_image
+    depends_on: []
+    when:
+      - event: [pull_request, push, manual]
+    environment:
+      UV_CACHE_DIR: /woodpecker/.uv-cache
+    commands:
+      - cd api
+      - uv sync --frozen
+      - uv run ruff check .
+      - uv run ruff format --check .
+      - uv run mypy app
+
+  api-test:
+    image: *uv_image
+    depends_on: []
+    when:
+      - event: [pull_request, push, manual]
+    environment:
+      UV_CACHE_DIR: /woodpecker/.uv-cache
+      APP_ENV: test
+      MONGODB_URI: mongodb://mongo:27017/?directConnection=true
+      MONGODB_DB: arctic_ci
+      JWT_SECRET: ci-only-not-a-secret
+      CORS_ORIGINS: '["http://localhost:5183"]'
+      LOG_LEVEL: warning
+      MEDIA_BUCKET: ci-media
+    commands:
+      - cd api
+      - uv sync --frozen
+      - uv run python ../scripts/mongo_rs_init.py "mongodb://mongo:27017/?directConnection=true" mongo:27017
+      - uv run pytest -q
+
+  web-check:
+    image: *bun_image
+    depends_on: []
+    when:
+      - event: [pull_request, push, manual]
+    commands:
+      - cd web
+      - bun install --frozen-lockfile
+      - if grep -q '"lint"' package.json; then bun run lint; fi
+      - bun run typecheck
+      - bun run --filter ./apps/contributor build
+      - bun run --filter ./apps/console build
+
+  # ------------------------------------------------- images (main only) ----
+  # Tag = first 12 chars of the commit SHA. Never `latest`.
+  image-api:
+    image: *buildx_image
+    depends_on: [api-lint, api-test, web-check]
+    when: *on_main_push
+    settings:
+      registry: *registry
+      username: _json_key
+      password:
+        from_secret: gar_sa_key
+      repo: asia-south1-docker.pkg.dev/arctic-v2/apps/api
+      dockerfile: deploy/docker/api.Dockerfile
+      context: .
+      tags: ${CI_COMMIT_SHA:0:12}
+      cache_from: asia-south1-docker.pkg.dev/arctic-v2/apps/api:buildcache
+      cache_to: type=registry,ref=asia-south1-docker.pkg.dev/arctic-v2/apps/api:buildcache,mode=max
+
+  image-contributor-web:
+    image: *buildx_image
+    depends_on: [api-lint, api-test, web-check]
+    when: *on_main_push
+    settings:
+      registry: *registry
+      username: _json_key
+      password:
+        from_secret: gar_sa_key
+      repo: asia-south1-docker.pkg.dev/arctic-v2/apps/contributor-web
+      dockerfile: deploy/docker/web.Dockerfile
+      context: .
+      build_args:
+        APP: contributor
+      tags: ${CI_COMMIT_SHA:0:12}
+
+  image-console-web:
+    image: *buildx_image
+    depends_on: [api-lint, api-test, web-check]
+    when: *on_main_push
+    settings:
+      registry: *registry
+      username: _json_key
+      password:
+        from_secret: gar_sa_key
+      repo: asia-south1-docker.pkg.dev/arctic-v2/apps/console-web
+      dockerfile: deploy/docker/web.Dockerfile
+      context: .
+      build_args:
+        APP: console
+      tags: ${CI_COMMIT_SHA:0:12}
+
+  # ------------------------------------------ staging: automatic bump ----
+  bump-staging:
+    image: *git_image
+    depends_on: [image-api, image-contributor-web, image-console-web]
+    when: *on_main_push
+    environment:
+      GIT_PUSH_TOKEN:
+        from_secret: git_push_token
+    commands:
+      - apk add --no-cache yq
+      - git fetch origin main && git checkout -B bump origin/main
+      - export TAG="${CI_COMMIT_SHA:0:12}"
+      - export FILE=deploy/k8s/overlays/staging/kustomization.yaml
+      - yq -i '(.images[] | select(.name == "api" or .name == "contributor-web" or .name == "console-web") | .newTag) = strenv(TAG)' "$$FILE"
+      - git config user.name "arctic-v2-ci"
+      - git config user.email "ci@arctic-v2.invalid"
+      - git add "$$FILE"
+      - if git diff --cached --quiet; then echo "staging already at $$TAG"; exit 0; fi
+      - 'git commit -m "deploy(staging): $$TAG [CI SKIP]" -m "from ${CI_COMMIT_SHA}"'
+      # main may have moved while we built: rebase onto it and retry (the bump
+      # only touches one file, so conflicts mean another bump won the race).
+      - export PUSH_URL="https://x-token-auth:$${GIT_PUSH_TOKEN}@$${CI_REPO_URL#https://}.git"
+      - for i in 1 2 3; do git pull --rebase "$$PUSH_URL" main && git push "$$PUSH_URL" HEAD:main && exit 0; sleep 5; done; exit 1
+
+  # -------------------------------------------- prod: manual promotion ----
+  # Copies whatever staging runs at the selected commit. Images already exist
+  # (they were built for staging), so promotion never rebuilds.
+  promote-prod:
+    image: *git_image
+    when:
+      - event: deployment
+        branch: main
+        evaluate: 'CI_PIPELINE_DEPLOY_TARGET == "production"'
+    environment:
+      GIT_PUSH_TOKEN:
+        from_secret: git_push_token
+    commands:
+      - apk add --no-cache yq
+      - export SRC=deploy/k8s/overlays/staging/kustomization.yaml
+      - export DST=deploy/k8s/overlays/prod/kustomization.yaml
+      - git fetch origin main && git checkout -B promote origin/main
+      - |
+        for IMG in api contributor-web console-web; do
+          export IMG
+          export TAG=$$(yq '.images[] | select(.name == strenv(IMG)) | .newTag' "$$SRC")
+          test -n "$$TAG" && test "$$TAG" != "000000000000" || { echo "no staging tag for $$IMG"; exit 1; }
+          yq -i '(.images[] | select(.name == strenv(IMG)) | .newTag) = strenv(TAG)' "$$DST"
+          echo "$$IMG -> $$TAG"
+        done
+      - git config user.name "arctic-v2-ci"
+      - git config user.email "ci@arctic-v2.invalid"
+      - git add "$$DST"
+      - if git diff --cached --quiet; then echo "prod already matches staging"; exit 0; fi
+      - 'git commit -m "deploy(prod): promote staging tags [CI SKIP]" -m "requested by ${CI_COMMIT_AUTHOR}, pipeline ${CI_PIPELINE_NUMBER}"'
+      - export PUSH_URL="https://x-token-auth:$${GIT_PUSH_TOKEN}@$${CI_REPO_URL#https://}.git"
+      - for i in 1 2 3; do git pull --rebase "$$PUSH_URL" main && git push "$$PUSH_URL" HEAD:main && exit 0; sleep 5; done; exit 1

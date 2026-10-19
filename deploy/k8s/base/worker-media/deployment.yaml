@@ -1,0 +1,88 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-media
+  labels:
+    app.kubernetes.io/name: worker-media
+    app.kubernetes.io/component: worker
+spec:
+  # No `replicas`: the KEDA ScaledObject (via its HPA) owns it.
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-media
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-media
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: worker-media
+      # Spot VMs give ~30s notice before preemption; GKE caps graceful
+      # termination for Spot Pods at 25s. A job killed mid-run is not lost: its
+      # lease expires and another worker re-claims it (contract §8), so media
+      # jobs must be idempotent (item_import resumes by seq; media_probe rewrites
+      # payload.meta).
+      terminationGracePeriodSeconds: 25
+      # Autopilot provisions Spot capacity from this selector (60-90% cheaper).
+      nodeSelector:
+        cloud.google.com/gke-spot: "true"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: worker-media
+      containers:
+        - name: worker
+          image: api   # same image as the api; only the command differs
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.worker", "--kinds", "item_import,media_probe"]
+          envFrom:
+            - configMapRef:
+                name: arctic-config
+            - secretRef:
+                name: arctic-secrets
+          env:
+            - name: POD_NAME   # handy as queue.leased_by
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          resources:
+            # Manifest streaming + media decoding are memory-heavy.
+            requests:
+              cpu: 500m
+              memory: 2Gi
+              ephemeral-storage: 4Gi   # scratch for downloaded media
+            limits:
+              cpu: "1"
+              memory: 3Gi
+              ephemeral-storage: 8Gi
+          # No HTTP probes: the worker has no port. A crashed process restarts via
+          # the container restart policy. When app.worker grows a heartbeat file,
+          # add: livenessProbe.exec ["python","-m","app.worker","--check-heartbeat"].
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 8Gi
